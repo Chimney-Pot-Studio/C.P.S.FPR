@@ -1,0 +1,145 @@
+name: cpsos-binaries
+
+# visibility and tag are never published - see the note above
+# 'Publish release'. The source is checked
+# out into src/, built there, and only the build output is ever published -
+# nothing from the source is committed or attached to this repository.
+#
+# Why the tag lives here: GitHub only runs workflows for pushes to the
+# repository that received them, so a tag pushed to the source repo would never
+# start a build here. Pushing the same tag to this repository does, over the
+# same SSH channel the rest of the project uses - no token in the trigger path.
+#
+# Secrets:
+
+on:
+  push:
+    tags:
+      - "cpsos-v*"          # e.g. cpsos-v3.2  (project + version)
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Source tag to build, e.g. cpsos-v3.2"
+        required: true
+        default: "cpsos-v3.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # tree for us; the same shape that the cpswa workflow in this repository
+      # already proved works.
+      - name: Fetch CPS.OS source at the matching tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          path: src
+          # with contents:read on the source.
+          token: ${{ secrets.SOURCE_PAT }}
+
+      - name: Toolchain
+        # Ubuntu 24.04 runners ship clang-18/llvm-18 as 'clang'/'lld' only when
+        # explicitly installed, and the build needs the versioned binaries
+        # (clang-19, lld-link-19, ld.lld-19) that the Makefile names. Install
+        # both families and report what is actually on PATH, so a failure
+        # later names the missing tool instead of failing cryptically.
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld llvm nasm python3 >/dev/null
+          for t in clang lld-link ld.lld nasm objcopy; do
+            printf '%-10s %s\n' "$t" "$(command -v $t || echo MISSING)"
+          done
+          # The Makefile names versioned tools; symlink them to the installed
+          # ones so the build works with whichever version the runner has.
+          for v in 18 19 20 21; do
+            if command -v clang-$v >/dev/null && [ ! -e /usr/local/bin/clang-$v ]; then
+              sudo ln -sf "$(command -v clang-$v)" /usr/local/bin/clang-$v || true
+            fi
+          done
+          echo "--- make version ---"
+          make --version | head -1
+
+      - name: Build CPS.OS
+        working-directory: src
+        run: |
+          set -e
+          make -j"$(nproc)"
+          echo "--- produced ---"
+          ls -la build/
+
+      - name: Stage binaries (no source)
+        run: |
+          set -e
+          mkdir -p dist
+          cp src/build/kernel.bin dist/cpsos-kernel.bin
+          cp src/build/kernel.elf dist/cpsos-kernel.elf
+          cp src/build/cpsos.efi   dist/cpsos-bootloader.efi
+          # Standalone EFI test payloads for the synthetic layer; each is an
+          # application, not source.
+          for g in src/guest/*.EFI; do
+            [ -f "$g" ] && cp "$g" dist/
+          done
+          ( cd dist && sha256sum ./* > SHA256SUMS )
+          ls -la dist
+
+      - name: Discard the fetched source
+        # Keeps the workspace free of source before anything is published, so
+        # no later step can pick it up by accident.
+        run: rm -rf src && echo "source removed; only dist/ remains" && ls
+
+      - name: Publish release with attachments
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh needs a repo context; the checkout step used path: src for the
+          # SOURCE repo, so this repo itself was never cloned and the workspace
+          # has no .git. -R makes gh explicit instead of guessing.
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG="${{ github.ref_name }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          V="${TAG#cpsos-v}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "reusing release $TAG"
+          else
+            cat > /tmp/notes.md <<EOF
+          Prebuilt CPS.OS binaries - Phase 3 complete: synthetic EFI
+          environment hosting real EFI applications.
+
+          - cpsos-kernel.bin       raw kernel image (loaded at 0x100000)
+          - cpsos-kernel.elf       same kernel with symbols
+          - cpsos-bootloader.efi   PE32+ EFI bootloader
+          - TESTAPP.EFI / CONCAPP.EFI / MINIMAL.EFI  synthetic-layer payloads
+          - SHA256SUMS             checksums
+
+          Verify: sha256sum -c SHA256SUMS
+          EOF
+            gh release create "$TAG" \
+              --title "CPS.OS $V" \
+              --notes-file /tmp/notes.md \
+              -R "${{ github.repository }}"
+          fi
+          gh release upload "$TAG" dist/* --clobber -R "${{ github.repository }}"
+
+          # GitHub attaches "Source code (zip/tar.gz)" to every release by
+          # itself; this repository is binaries-only by design, so drop them.
+          for asset in $(gh api "repos/${{ github.repository }}/releases" \
+                    --jq ".[] | select(.tag_name==\"$TAG\") | .assets[] | select(.name|test(\"^(zip|tar)\")) | .id"); do
+            gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$asset" >/dev/null \
+              && echo "removed auto source archive"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpsos-binaries-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error

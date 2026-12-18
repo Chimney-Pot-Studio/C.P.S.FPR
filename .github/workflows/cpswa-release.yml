@@ -1,0 +1,163 @@
+name: cpswa-android-binaries
+
+# This repository never holds source; the workflow checks the source repo out
+# into a subdirectory, builds there, and publishes only the artifacts.
+
+on:
+  push:
+    tags:
+      - "cpswa-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Source tag to build, e.g. cpswa-v1.0"
+        required: true
+        default: "cpswa-v1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch C.P.S.W-A source at the matching tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          path: src
+          token: ${{ secrets.SOURCE_PAT }}
+
+      - name: Resolve NDK r30 (preinstalled on the runner)
+        run: |
+          set -e
+          for v in 30.0.16248370 29.0.14206865 27.3.13750724; do
+            if [ -d "/usr/local/lib/android/sdk/ndk/$v" ]; then
+              echo "ANDROID_NDK_HOME=/usr/local/lib/android/sdk/ndk/$v" >> "$GITHUB_ENV"
+              echo "NDK_VERSION=$v" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            yes | sdkmanager --install "ndk;30.0.16248370" >/dev/null
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          fi
+          echo "NDK = $ANDROID_NDK_HOME"
+
+      - name: Put SDK build-tools + keytool on PATH
+        run: |
+          set -u
+          for d in /usr/local/lib/android/sdk/build-tools/*/; do
+            echo "$d" >> "$GITHUB_PATH"
+            export PATH="$d:$PATH"
+          done
+          for h in /usr/lib/jvm/*/ /opt/hostedtoolcache/*/x64/; do
+            if [ -x "${h}bin/keytool" ]; then
+              echo "JAVA_HOME=${h%/}" >> "$GITHUB_ENV"
+              echo "${h}bin" >> "$GITHUB_PATH"
+              break
+            fi
+          done
+          command -v aapt2 || echo "WARN: aapt2 missing"
+
+      - name: Build exe + shared library
+        run: |
+          set -e
+          cd src
+          export ANDROID_NDK_HOME API_LEVEL=34 ABI=arm64-v8a
+          cmake -B build/rel-exe -S . -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_NATIVE_API_LEVEL=34 -DANDROID_ABI=arm64-v8a -G Ninja
+          cmake --build build/rel-exe -- -j"$(nproc)"
+          cmake -B build/rel-apk -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIB=ON \
+            -DANDROID_NATIVE_API_LEVEL=34 -DANDROID_ABI=arm64-v8a -G Ninja
+          cmake --build build/rel-apk -- -j"$(nproc)"
+
+      - name: Verify exe is ARM64 + bionic (not glibc)
+        run: |
+          set -e
+          F=src/build/rel-exe/bin/arm64-v8a/android_vulkan
+          readelf -h "$F" | grep -E "Machine.*AArch64" || { echo "not ARM64"; exit 1; }
+          readelf -d "$F" | grep -E "NEEDED.*\[libc\.so\]" || { echo "no bionic libc.so"; exit 1; }
+          if readelf -d "$F" | grep -E "NEEDED.*\[libc\.so\.6\]"; then
+            echo "linked glibc - wrong ABI for Android"; exit 1
+          fi
+          echo "ARM64 + bionic OK"
+
+      - name: Build APK (aapt2 toolchain)
+        run: |
+          set -e
+          cd src
+          export ANDROID_SDK=/usr/local/lib/android/sdk
+          export API_LEVEL=34 ABI=arm64-v8a
+          mkdir -p src/main/jniLibs/arm64-v8a
+          cp build/rel-apk/lib/arm64-v8a/libandroid_vulkan.so src/main/jniLibs/arm64-v8a/
+          chmod +x build_apk.sh
+          ./build_apk.sh
+          A=build/apk_output/app-debug.apk
+          [ -s "$A" ] || { echo "APK not produced: $A"; exit 1; }
+
+      - name: Verify APK is installable (aapt2 badging + signature)
+        run: |
+          set -e
+          AAPT2=$(ls /usr/local/lib/android/sdk/build-tools/*/aapt2 | head -1)
+          APKSIGNER=$(ls /usr/local/lib/android/sdk/build-tools/*/apksigner | head -1)
+          A=src/build/apk_output/app-debug.apk
+          "$AAPT2" dump badging "$A" || { echo "APK not parseable -> not installable"; exit 1; }
+          BADGE=$("$AAPT2" dump badging "$A")
+          echo "$BADGE" | grep -E "^package: name="  || { echo "no package name"; exit 1; }
+          echo "$BADGE" | grep -E "launchable-activity" || { echo "no launchable activity"; exit 1; }
+          echo "$BADGE" | grep -E "native-code:"      || { echo "no native-code entry"; exit 1; }
+          "$APKSIGNER" verify --print-certs "$A" || { echo "signature invalid"; exit 1; }
+
+      - name: Stage binaries (no source)
+        run: |
+          set -e
+          mkdir -p dist
+          cp src/build/apk_output/app-debug.apk dist/cpswa-vulkan-renderer.apk
+          cp src/build/rel-exe/bin/arm64-v8a/android_vulkan dist/cpswa-android_vulkan-arm64
+          cp src/build/rel-apk/lib/arm64-v8a/libandroid_vulkan.so dist/cpswa-libandroid_vulkan-arm64.so
+          ( cd dist && sha256sum ./* > SHA256SUMS )
+          ls -la dist
+
+      - name: Publish release with attachments
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh release needs a repo context; the checkout step used path: src
+          # for the SOURCE repo, so this repo itself was never cloned and the
+          # workspace has no .git. -R makes gh explicit instead of guessing.
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG="${{ github.ref_name }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          V="${TAG#cpswa-v}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "reusing release $TAG"
+          else
+            cat > /tmp/notes.md <<EOF
+          Prebuilt Android binaries for C.P.S.W.A (C++/Vulkan renderer).
+
+
+          - cpswa-vulkan-renderer.apk  installable APK (arm64-v8a, minSdk 21)
+          - cpswa-android_vulkan-arm64 native executable (Termux)
+          - cpswa-libandroid_vulkan-arm64.so  shared library
+          - SHA256SUMS  checksums
+
+          Verify: sha256sum -c SHA256SUMS
+          Install: adb install -r cpswa-vulkan-renderer.apk
+          EOF
+            gh release create "$TAG" \
+              --title "C.P.S.W-A $V" \
+              --notes-file /tmp/notes.md \
+              -R "${{ github.repository }}"
+          fi
+          gh release upload "$TAG" dist/* --clobber -R "${{ github.repository }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpswa-binaries-${{ github.ref_name }}
+          path: dist/
