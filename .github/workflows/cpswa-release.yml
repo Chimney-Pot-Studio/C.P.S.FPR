@@ -22,10 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Wait for tag to propagate (cross-repo delay)
+        env:
+          SOURCE_REPO: ${{ vars.SOURCE_REPO }}
         run: |
           set -e
           for i in $(seq 1 12); do
-            if git ls-remote --tags --exit-code https://github.com/Chimney-Pot-Studio/C.P.S.W-A.git "refs/tags/${{ github.ref_name }}" >/dev/null 2>&1; then
+            if git ls-remote --tags --exit-code "https://github.com/${{ env.SOURCE_REPO }}.git" "refs/tags/${{ github.ref_name }}" >/dev/null 2>&1; then
               echo "Tag ${{ github.ref_name }} found in source repo"
               exit 0
             fi
