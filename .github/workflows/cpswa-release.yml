@@ -21,6 +21,20 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Wait for tag to propagate (cross-repo delay)
+        run: |
+          set -e
+          for i in $(seq 1 12); do
+            if git ls-remote --tags --exit-code https://github.com/Chimney-Pot-Studio/C.P.S.W-A.git "refs/tags/${{ github.ref_name }}" >/dev/null 2>&1; then
+              echo "Tag ${{ github.ref_name }} found in source repo"
+              exit 0
+            fi
+            echo "Waiting for tag ${{ github.ref_name }} to propagate... ($i/12)"
+            sleep 5
+          done
+          echo "Tag not found after 60s, proceeding anyway (may fail)"
+          exit 0
+
       - name: Fetch C.P.S.W-A source at the matching tag
         uses: actions/checkout@v4
         with:
