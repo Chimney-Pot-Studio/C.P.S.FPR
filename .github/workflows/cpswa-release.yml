@@ -155,7 +155,7 @@ jobs:
             echo "reusing release $TAG"
           else
             cat > /tmp/notes.md <<EOF
-          Prebuilt Android binaries for C.P.S.W.A (C++/Vulkan renderer).
+          Prebuilt Android binaries for cps-wa (arm64-v8a).
 
 
           - cps-wa.apk  installable APK (arm64-v8a, minSdk 21)
