@@ -167,7 +167,7 @@ jobs:
           Install: adb install -r cps-wa.apk
           EOF
             gh release create "$TAG" \
-              --title "C.P.S.W-A $V" \
+              --title "cps-wa $V" \
               --notes-file /tmp/notes.md \
               -R "${{ github.repository }}"
           fi
