@@ -173,6 +173,21 @@ jobs:
           fi
           gh release upload "$TAG" dist/* --clobber -R "${{ github.repository }}"
 
+      - name: Notify C.P.S.W.S. to sync release list
+        # 发布成功后通知主站仓库同步 releases 数据到前端。
+        # 需要 secret SOURCE_PAT 具备对 C.P.S.W.S. 的 actions:write 权限；
+        # 若 dispatch 失败，主站侧的 20 分钟巡逻工作流会兜底补同步。
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_PAT }}
+        run: |
+          set -e
+          gh api repos/Chimney-Pot-Studio/C.P.S.W.S./dispatches \
+            -f event_type=fpr-release-published \
+            -f 'client_payload[repo]=${{ github.repository }}' \
+            -f 'client_payload[tag]=${{ github.ref_name }}' \
+            && echo "dispatch sent"
+
       - uses: actions/upload-artifact@v4
         with:
           name: cpswa-binaries-${{ github.ref_name }}
